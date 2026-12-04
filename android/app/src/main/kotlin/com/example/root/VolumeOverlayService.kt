@@ -12,6 +12,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
@@ -53,6 +54,10 @@ class VolumeOverlayService : Service() {
         private const val KEY_ENABLED = "enabled"
         private const val KEY_X = "x"
         private const val KEY_Y = "y"
+        // Position is stored relative to the screen (side + height fraction) so
+        // it stays on screen and on the same edge when the orientation changes.
+        private const val KEY_ON_RIGHT = "on_right"
+        private const val KEY_Y_FRACTION = "y_fraction"
         private const val CHANNEL_ID = "volume_widget"
         private const val NOTIFICATION_ID = 4107
         const val ACTION_STOP = "com.example.root.action.STOP_VOLUME_WIDGET"
@@ -161,6 +166,9 @@ class VolumeOverlayService : Service() {
     // where the collapsed pill sits; restored when the panel collapses
     private var pillX = 0
     private var pillY = 0
+    private var pillOnRight = true
+    private var pillYFraction = 0.35f
+    private var lastOrientation = Configuration.ORIENTATION_UNDEFINED
 
     private val volumeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -330,12 +338,9 @@ class VolumeOverlayService : Service() {
             gravity = Gravity.TOP or Gravity.START
         }
 
-        val p = prefs(this)
-        val (screenW, screenH) = screenSize()
-        pillX = p.getInt(KEY_X, screenW - dp(PILL_W) - dp(EDGE_MARGIN))
-        pillY = p.getInt(KEY_Y, (screenH * 0.35).toInt())
-        params.x = pillX
-        params.y = pillY
+        loadPillPosition()
+        lastOrientation = resources.configuration.orientation
+        placePill()
 
         rootView = object : FrameLayout(this) {
             @SuppressLint("ClickableViewAccessibility")
@@ -537,12 +542,60 @@ class VolumeOverlayService : Service() {
         val (screenW, screenH) = screenSize()
         val w = dp(PILL_W)
         val h = dp(PILL_H)
-        pillX = if (params.x + w / 2 > screenW / 2) screenW - w - dp(EDGE_MARGIN) else dp(EDGE_MARGIN)
-        pillY = params.y.coerceIn(dp(24), (screenH - h - dp(24)).coerceAtLeast(0))
+        pillOnRight = params.x + w / 2 > screenW / 2
+        val minY = dp(24)
+        val maxY = (screenH - h - dp(24)).coerceAtLeast(minY)
+        val y = params.y.coerceIn(minY, maxY)
+        pillYFraction = if (maxY > minY) (y - minY).toFloat() / (maxY - minY) else 0.5f
+        prefs(this).edit()
+            .putBoolean(KEY_ON_RIGHT, pillOnRight)
+            .putFloat(KEY_Y_FRACTION, pillYFraction)
+            .apply()
+        placePill()
+    }
+
+    /** Reads the saved side/height, migrating the old pixel-based keys if needed. */
+    private fun loadPillPosition() {
+        val p = prefs(this)
+        if (p.contains(KEY_ON_RIGHT)) {
+            pillOnRight = p.getBoolean(KEY_ON_RIGHT, true)
+            pillYFraction = p.getFloat(KEY_Y_FRACTION, 0.35f).coerceIn(0f, 1f)
+        } else if (p.contains(KEY_X)) {
+            // old versions saved raw pixels; best-effort conversion
+            val (screenW, screenH) = screenSize()
+            pillOnRight = p.getInt(KEY_X, screenW) + dp(PILL_W) / 2 > screenW / 2
+            pillYFraction = (p.getInt(KEY_Y, 0).toFloat() / screenH.coerceAtLeast(1)).coerceIn(0f, 1f)
+            p.edit().remove(KEY_X).remove(KEY_Y)
+                .putBoolean(KEY_ON_RIGHT, pillOnRight)
+                .putFloat(KEY_Y_FRACTION, pillYFraction)
+                .apply()
+        }
+    }
+
+    /** Puts the collapsed pill on its saved edge for the current screen size. */
+    private fun placePill() {
+        val (screenW, screenH) = screenSize()
+        val w = dp(PILL_W)
+        val h = dp(PILL_H)
+        val minY = dp(24)
+        val maxY = (screenH - h - dp(24)).coerceAtLeast(minY)
+        pillX = if (pillOnRight) screenW - w - dp(EDGE_MARGIN) else dp(EDGE_MARGIN)
+        pillY = (minY + pillYFraction * (maxY - minY)).toInt()
         params.x = pillX
         params.y = pillY
         applyLayout()
-        prefs(this).edit().putInt(KEY_X, pillX).putInt(KEY_Y, pillY).apply()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (rootView == null || newConfig.orientation == lastOrientation) return
+        lastOrientation = newConfig.orientation
+        // Window metrics can lag the config change slightly; re-place after it settles.
+        handler.post {
+            if (rootView == null) return@post
+            if (isExpanded) collapse()
+            placePill()
+        }
     }
 
     private fun screenSize(): Pair<Int, Int> {
